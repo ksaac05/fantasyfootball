@@ -10,12 +10,122 @@ import plotly.express as px
 from espn_api.football import League as EspnLeague
 
 # ---------------------------------------------------------
-# Page Config
+# Saved ESPN Credentials
+# ---------------------------------------------------------
+DEFAULT_ESPN_S2 = (
+    "AEATylY9UAg%2Fdk3NLoeTr5jwkZp7Xtm1K9bUbSAiEX3qlMPBmHTfuJhhTAm9oQJmZBK3ku1kT1xf%2B"
+    "rOiqJmqH0vDO6IQDncbeHXNWwXJKW7kudYc6dIfm3NXUEgF3uad%2B5SwaNa%2BtZQQnfMboMQGwpvMU1LG"
+    "dVBozqQsCRfBOYQPqG3LV8oMuphsGkeSrY6tCkvRrn4xC6AR%2FedVwUenu2V31SF%2FxJf1VvnYw4P%2F"
+    "PbFxqk%2FhIMz%2BVkiteEFcUSSE%2FIIwDsYkLnnMRhOubbkYbPQa3gEFw00Umk9PHEkBidcyZQ%3D%3D"
+)
+DEFAULT_SWID = "{0E10BCEA-27E9-461D-9EF1-65908943761F}"
+
+# ---------------------------------------------------------
+# Page Config & Custom ESPN-Style Scoreboard CSS
 # ---------------------------------------------------------
 st.set_page_config(
     page_title="2026 ESPN Fantasy Championship Hub",
     page_icon="🏆",
     layout="wide",
+)
+
+st.markdown(
+    """
+    <style>
+    .espn-card {
+        background-color: #161b22;
+        border: 1px solid #30363d;
+        border-radius: 10px;
+        padding: 16px 20px;
+        margin-bottom: 16px;
+        box-shadow: 0 4px 12px rgba(0,0,0,0.25);
+    }
+    .espn-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 0.80rem;
+        color: #8b949e;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        margin-bottom: 10px;
+        border-bottom: 1px solid #21262d;
+        padding-bottom: 6px;
+    }
+    .espn-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin: 6px 0;
+    }
+    .team-title {
+        font-size: 1.12rem;
+        font-weight: 700;
+        color: #f0f6fc;
+    }
+    .team-sub {
+        font-size: 0.82rem;
+        color: #8b949e;
+    }
+    .score-box {
+        text-align: right;
+    }
+    .proj-score {
+        font-size: 1.35rem;
+        font-weight: 800;
+        color: #ffffff;
+    }
+    .espn-ref {
+        font-size: 0.78rem;
+        color: #8b949e;
+    }
+    .prob-labels {
+        display: flex;
+        justify-content: space-between;
+        font-weight: 700;
+        font-size: 0.90rem;
+        margin-top: 10px;
+        margin-bottom: 4px;
+    }
+    .prob-bar-bg {
+        width: 100%;
+        height: 12px;
+        background-color: #d93025;
+        border-radius: 6px;
+        overflow: hidden;
+        display: flex;
+    }
+    .prob-bar-away {
+        height: 100%;
+        background: linear-gradient(90deg, #1a73e8, #4da3ff);
+        transition: width 0.4s ease;
+    }
+    .prob-bar-home {
+        height: 100%;
+        background: linear-gradient(90deg, #ff5252, #d93025);
+        transition: width 0.4s ease;
+    }
+    .badge-upset {
+        background-color: rgba(255, 171, 0, 0.18);
+        color: #ffab00;
+        border: 1px solid #ffab00;
+        padding: 2px 8px;
+        border-radius: 12px;
+        font-size: 0.75rem;
+        font-weight: 700;
+    }
+    .badge-lock {
+        background-color: rgba(46, 160, 67, 0.18);
+        color: #3fb950;
+        border: 1px solid #3fb950;
+        padding: 2px 8px;
+        border-radius: 12px;
+        font-size: 0.75rem;
+        font-weight: 700;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
 )
 
 # ---------------------------------------------------------
@@ -60,7 +170,6 @@ def load_nfl_data(season: int):
     stats_df = stats_raw.to_pandas() if hasattr(stats_raw, "to_pandas") else pd.DataFrame(stats_raw)
     sched_df = sched_raw.to_pandas() if hasattr(sched_raw, "to_pandas") else pd.DataFrame(sched_raw)
 
-    # Standardize key column names across nflverse schema versions
     if "player_display_name" not in stats_df.columns:
         if "player_name" in stats_df.columns:
             stats_df["player_display_name"] = stats_df["player_name"]
@@ -73,7 +182,6 @@ def load_nfl_data(season: int):
         else:
             stats_df["recent_team"] = "FA"
 
-    # Keep regular season weeks (1-18) if season_type exists
     if "season_type" in stats_df.columns:
         stats_df = stats_df[stats_df["season_type"] == "REG"].copy()
 
@@ -82,7 +190,7 @@ def load_nfl_data(season: int):
 
 @st.cache_data(ttl=600)
 def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "", week: int = 15):
-    """Connect to a public or private ESPN Fantasy Football league safely."""
+    """Connect to ESPN Fantasy Football league and extract teams, rosters, box scores, and free agents."""
     try:
         if espn_s2.strip() and swid.strip():
             league = EspnLeague(league_id=league_id, year=year, espn_s2=espn_s2.strip(), swid=swid.strip())
@@ -90,26 +198,28 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
             league = EspnLeague(league_id=league_id, year=year)
 
         teams_data = {}
-        injury_lookup = {}
+        espn_player_meta = {}
 
         for team in league.teams:
-            # Handle espn-api variations in owner field
             owner_str = ""
             if getattr(team, "owner", None):
                 owner_str = str(team.owner)
             elif getattr(team, "owners", None) and isinstance(team.owners, list) and len(team.owners) > 0:
                 first_owner = team.owners[0]
-                if isinstance(first_owner, dict):
-                    owner_str = first_owner.get("displayName", "")
-                else:
-                    owner_str = str(first_owner)
+                owner_str = first_owner.get("displayName", "") if isinstance(first_owner, dict) else str(first_owner)
 
             t_name = f"{team.team_name} ({owner_str})" if owner_str else str(team.team_name)
             roster_list = []
             for p in getattr(team, "roster", []):
                 norm = normalize_name(getattr(p, "name", ""))
                 inj = getattr(p, "injuryStatus", "ACTIVE") or "ACTIVE"
-                injury_lookup[norm] = inj
+                espn_proj = float(getattr(p, "projected_points", 0.0) or 0.0)
+                espn_player_meta[norm] = {
+                    "injury": inj,
+                    "espn_proj": espn_proj,
+                    "pct_owned": float(getattr(p, "percent_owned", 0.0) or 0.0),
+                    "pct_started": float(getattr(p, "percent_started", 0.0) or 0.0),
+                }
                 roster_list.append(
                     {
                         "name": getattr(p, "name", "Unknown"),
@@ -118,18 +228,18 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
                         "pro_team": getattr(p, "proTeam", ""),
                         "slot": getattr(p, "lineupSlot", ""),
                         "injury": inj,
-                        "espn_proj": getattr(p, "projected_points", 0.0) or 0.0,
+                        "espn_proj": espn_proj,
                     }
                 )
             teams_data[t_name] = {
                 "team_id": getattr(team, "team_id", 0),
                 "team_name": getattr(team, "team_name", t_name),
+                "owner": owner_str,
                 "wins": getattr(team, "wins", 0),
                 "losses": getattr(team, "losses", 0),
                 "roster": roster_list,
             }
 
-        # Pull available ESPN Free Agents across skill positions
         free_agents = []
         for pos in ["QB", "RB", "WR", "TE"]:
             try:
@@ -137,7 +247,13 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
                 for p in fas:
                     norm = normalize_name(getattr(p, "name", ""))
                     inj = getattr(p, "injuryStatus", "ACTIVE") or "ACTIVE"
-                    injury_lookup[norm] = inj
+                    espn_proj = float(getattr(p, "projected_points", 0.0) or 0.0)
+                    espn_player_meta[norm] = {
+                        "injury": inj,
+                        "espn_proj": espn_proj,
+                        "pct_owned": float(getattr(p, "percent_owned", 0.0) or 0.0),
+                        "pct_started": float(getattr(p, "percent_started", 0.0) or 0.0),
+                    }
                     free_agents.append(
                         {
                             "name": getattr(p, "name", "Unknown"),
@@ -145,26 +261,52 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
                             "pos": pos,
                             "pro_team": getattr(p, "proTeam", ""),
                             "injury": inj,
-                            "pct_owned": getattr(p, "percent_owned", 0.0) or 0.0,
-                            "espn_proj": getattr(p, "projected_points", 0.0) or 0.0,
+                            "pct_owned": float(getattr(p, "percent_owned", 0.0) or 0.0),
+                            "espn_proj": espn_proj,
                         }
                     )
             except Exception:
                 pass
 
-        # Pull current week's box scores / head-to-head matchups
+        # Detailed box scores including active starters, live points, and projected points
         matchups = []
         try:
             box_scores = league.box_scores(week)
             for b in box_scores:
-                home_name = b.home_team.team_name if getattr(b, "home_team", None) else "BYE"
-                away_name = b.away_team.team_name if getattr(b, "away_team", None) else "BYE"
+                def parse_lineup(lineup_objs):
+                    parsed = []
+                    for lp in lineup_objs or []:
+                        slot = str(getattr(lp, "slot_position", getattr(lp, "lineupSlot", "")))
+                        if slot in {"BE", "IR"}:
+                            continue
+                        parsed.append(
+                            {
+                                "name": getattr(lp, "name", "Unknown"),
+                                "norm_name": normalize_name(getattr(lp, "name", "")),
+                                "pos": getattr(lp, "position", ""),
+                                "slot": slot,
+                                "points": float(getattr(lp, "points", 0.0) or 0.0),
+                                "projected_points": float(getattr(lp, "projected_points", 0.0) or 0.0),
+                                "injury": getattr(lp, "injuryStatus", "ACTIVE") or "ACTIVE",
+                            }
+                        )
+                    return parsed
+
+                home_t = getattr(b, "home_team", None)
+                away_t = getattr(b, "away_team", None)
+
                 matchups.append(
                     {
-                        "home_team": home_name,
-                        "away_team": away_name,
-                        "home_proj": getattr(b, "home_projected", 0.0),
-                        "away_proj": getattr(b, "away_projected", 0.0),
+                        "home_team": home_t.team_name if home_t else "BYE",
+                        "home_record": f"{home_t.wins}-{home_t.losses}" if home_t else "",
+                        "home_score": float(getattr(b, "home_score", 0.0) or 0.0),
+                        "home_proj": float(getattr(b, "home_projected", 0.0) or 0.0),
+                        "home_lineup": parse_lineup(getattr(b, "home_lineup", [])),
+                        "away_team": away_t.team_name if away_t else "BYE",
+                        "away_record": f"{away_t.wins}-{away_t.losses}" if away_t else "",
+                        "away_score": float(getattr(b, "away_score", 0.0) or 0.0),
+                        "away_proj": float(getattr(b, "away_projected", 0.0) or 0.0),
+                        "away_lineup": parse_lineup(getattr(b, "away_lineup", [])),
                     }
                 )
         except Exception:
@@ -176,7 +318,7 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
             "league_name": league_title,
             "teams": teams_data,
             "free_agents": pd.DataFrame(free_agents),
-            "injury_lookup": injury_lookup,
+            "player_meta": espn_player_meta,
             "matchups": matchups,
         }
     except Exception as e:
@@ -335,8 +477,9 @@ def evaluate_player(
     stats_df: pd.DataFrame,
     sched_df: pd.DataFrame,
     dvp_df: pd.DataFrame,
-    espn_injury_map: dict,
+    espn_meta_map: dict,
     target_week: int,
+    max_season_week: int,
 ):
     p_games = stats_df[stats_df["player_display_name"] == player_name].sort_values("week")
     if p_games.empty:
@@ -347,13 +490,27 @@ def evaluate_player(
     team = latest_row.get("recent_team", "FA")
 
     norm = normalize_name(player_name)
-    raw_status = espn_injury_map.get(norm, "ACTIVE").upper()
+    meta = espn_meta_map.get(norm, {})
+    raw_status = str(meta.get("injury", "ACTIVE")).upper()
+    espn_live_proj = float(meta.get("espn_proj", 0.0))
+    pct_started = float(meta.get("pct_started", 0.0))
+
     status_display = "Healthy" if raw_status in {"ACTIVE", "NORMAL"} else raw_status.title()
 
+    games_played = len(p_games)
+    expected_games = max(1, min(max_season_week, target_week - 1))
+    participation_rate = min(1.0, games_played / expected_games)
+
+    recent_window_weeks = list(range(max(1, max_season_week - 3), max_season_week + 1))
+    recent_pts_list = []
+    for wk in recent_window_weeks:
+        wk_row = p_games[p_games["week"] == wk]
+        recent_pts_list.append(float(wk_row.iloc[0]["fantasy_pts"]) if not wk_row.empty else 0.0)
+
+    recent_avg = float(np.mean(recent_pts_list))
     season_avg = float(p_games["fantasy_pts"].mean())
-    last4 = p_games.tail(4)
-    recent_avg = float(last4["fantasy_pts"].mean())
-    floor_pts = float(p_games["fantasy_pts"].quantile(0.25))
+    std_dev = float(p_games["fantasy_pts"].std()) if len(p_games) > 1 else 4.5
+    floor_pts = float(p_games["fantasy_pts"].quantile(0.25)) * participation_rate
     ceiling_pts = float(p_games["fantasy_pts"].quantile(0.85))
 
     boom_thresh = {"QB": 24.0, "RB": 18.0, "WR": 18.0, "TE": 14.0}.get(pos, 18.0)
@@ -361,8 +518,9 @@ def evaluate_player(
     boom_pct = round((p_games["fantasy_pts"] >= boom_thresh).mean() * 100, 0)
     bust_pct = round((p_games["fantasy_pts"] <= bust_thresh).mean() * 100, 0)
 
-    avg_targets = float(last4["targets"].mean()) if "targets" in last4.columns else 0.0
-    avg_carries = float(last4["carries"].mean()) if "carries" in last4.columns else 0.0
+    last4_played = p_games.tail(4)
+    avg_targets = float(last4_played["targets"].mean()) if "targets" in last4_played.columns else 0.0
+    avg_carries = float(last4_played["carries"].mean()) if "carries" in last4_played.columns else 0.0
 
     env = get_game_environment(team, target_week, sched_df)
     opp = env["opp"]
@@ -374,8 +532,15 @@ def evaluate_player(
             dvp_mult = float(m_row.iloc[0]["matchup_multiplier"])
             def_rank = int(round(m_row.iloc[0]["def_rank"]))
 
-    base_proj = (0.55 * recent_avg) + (0.45 * season_avg)
-    projected_pts = 0.0 if env["matchup_label"] == "BYE" else round(base_proj * dvp_mult * env["env_multiplier"], 2)
+    form_proj = ((0.55 * recent_avg) + (0.45 * season_avg * participation_rate)) * dvp_mult * env["env_multiplier"]
+
+    if espn_live_proj > 0:
+        projected_pts = round((0.55 * espn_live_proj) + (0.45 * form_proj), 2)
+        if espn_live_proj < 6.0:
+            floor_pts = round(min(floor_pts, espn_live_proj * 0.45), 2)
+            ceiling_pts = round(min(ceiling_pts, espn_live_proj * 1.85), 2)
+    else:
+        projected_pts = round(form_proj, 2)
 
     if raw_status in {"OUT", "INJURY_RESERVE", "IR", "SUSPENSION", "SUSPENDED"} or env["matchup_label"] == "BYE":
         projected_pts = 0.0
@@ -384,21 +549,29 @@ def evaluate_player(
     elif raw_status == "QUESTIONABLE":
         projected_pts = round(projected_pts * 0.90, 2)
 
-    sos_rank, sos_grade, sos_details = compute_playoff_sos(team, pos, sched_df, dvp_df)
+    role_tag = "Starter"
+    if espn_live_proj > 0 and espn_live_proj < 6.5 and pos in {"RB", "WR", "TE"}:
+        role_tag = "🔗 Handcuff / Backup"
+    elif pct_started >= 65:
+        role_tag = "🔒 Every-Week Starter"
 
+    sos_rank, sos_grade, sos_details = compute_playoff_sos(team, pos, sched_df, dvp_df)
     hist_cols = [c for c in ["week", "opponent_team", "fantasy_pts"] if c in p_games.columns]
 
     return {
         "Player": player_name,
         "Pos": pos,
         "Team": team,
+        "Role": role_tag,
         "Matchup": env["matchup_label"],
         "DvP Rank": f"#{def_rank} vs {pos}" if opp else "BYE",
         "Vegas & Weather": env["environment_alert"],
         "Status": status_display,
+        "ESPN Proj": round(espn_live_proj, 1),
         "Projected Pts": projected_pts,
         "Floor (25%)": round(floor_pts, 2),
         "Ceiling (85%)": round(ceiling_pts, 2),
+        "Volatility (SD)": round(std_dev, 2),
         "Boom %": f"{int(boom_pct)}%",
         "Bust %": f"{int(bust_pct)}%",
         "Last 4 Avg": round(recent_avg, 2),
@@ -408,6 +581,131 @@ def evaluate_player(
         "Playoff SOS": sos_grade,
         "Playoff Schedule (W15-17)": sos_details,
         "history": p_games[hist_cols],
+    }
+
+
+def simulate_matchup_win_prob(
+    home_lineup: list,
+    away_lineup: list,
+    home_espn_proj: float,
+    away_espn_proj: float,
+    home_live_score: float,
+    away_live_score: float,
+    skill_stats: pd.DataFrame,
+    schedules: pd.DataFrame,
+    dvp_table: pd.DataFrame,
+    espn_meta_map: dict,
+    norm_to_display: dict,
+    target_week: int,
+    max_season_week: int,
+    n_sims: int = 10000,
+):
+    """
+    Run a 10,000-iteration Monte Carlo simulation for a head-to-head matchup using:
+    1) Actual points already scored by locked/live players
+    2) Model projections (recent form + DvP + Vegas/weather + ESPN depth-chart anchor) for remaining starters
+    3) Player-specific historical standard deviation & right-skewed boom distributions
+    """
+    rng = np.random.default_rng(seed=42 + target_week)
+
+    def simulate_side(lineup_players, fallback_espn_proj, live_score):
+        if not lineup_players:
+            # Fallback if box score lineup list isn't populated yet
+            mean_val = max(live_score, fallback_espn_proj)
+            samples = rng.normal(loc=mean_val, scale=18.0, size=n_sims)
+            return np.clip(samples, 0, None), round(mean_val, 2), []
+
+        total_samples = np.zeros(n_sims)
+        expected_total = 0.0
+        starter_breakdown = []
+
+        for p in lineup_players:
+            actual_pts = float(p.get("points", 0.0))
+            espn_p_proj = float(p.get("projected_points", 0.0))
+            disp_name = norm_to_display.get(p["norm_name"])
+
+            # If player has already played (actual points > 0 and ESPN remaining proj <= actual), lock actuals
+            if actual_pts > 0 and espn_p_proj <= actual_pts * 1.05:
+                total_samples += actual_pts
+                expected_total += actual_pts
+                starter_breakdown.append(
+                    {
+                        "Slot": p["slot"],
+                        "Player": p["name"],
+                        "Status": "Final / Live",
+                        "Model Proj": round(actual_pts, 2),
+                        "ESPN Proj": round(espn_p_proj, 2),
+                    }
+                )
+                continue
+
+            if disp_name:
+                ev = evaluate_player(
+                    disp_name,
+                    skill_stats,
+                    schedules,
+                    dvp_table,
+                    espn_meta_map,
+                    target_week,
+                    max_season_week,
+                )
+            else:
+                ev = None
+
+            if ev:
+                mu = float(ev["Projected Pts"])
+                sigma = max(2.5, float(ev["Volatility (SD)"]))
+                matchup_str = f"{ev['Matchup']} ({ev['DvP Rank']})"
+            else:
+                # D/ST, K, or unmapped rookie -> use ESPN proj with positional variance
+                mu = espn_p_proj
+                sigma = 4.5 if p.get("pos") in {"D/ST", "DST", "K"} else 5.5
+                matchup_str = p.get("pos", "")
+
+            if mu <= 0.1:
+                player_sims = np.zeros(n_sims)
+            else:
+                # Gamma distribution captures realistic fantasy right-skew (floor near 0, boom upside)
+                variance = sigma**2
+                shape = (mu**2) / variance
+                scale = variance / mu
+                player_sims = rng.gamma(shape=shape, scale=scale, size=n_sims)
+
+            total_samples += player_sims
+            expected_total += mu
+            starter_breakdown.append(
+                {
+                    "Slot": p["slot"],
+                    "Player": p["name"],
+                    "Matchup": matchup_str,
+                    "Model Proj": round(mu, 2),
+                    "ESPN Proj": round(espn_p_proj, 2),
+                }
+            )
+
+        return total_samples, round(expected_total, 2), starter_breakdown
+
+    home_sims, home_model_proj, home_details = simulate_side(home_lineup, home_espn_proj, home_live_score)
+    away_sims, away_model_proj, away_details = simulate_side(away_lineup, away_espn_proj, away_live_score)
+
+    home_wins = np.sum(home_sims > away_sims)
+    ties = np.sum(np.isclose(home_sims, away_sims))
+    home_win_pct = round(((home_wins + 0.5 * ties) / n_sims) * 100, 1)
+    away_win_pct = round(100.0 - home_win_pct, 1)
+
+    return {
+        "home_win_pct": home_win_pct,
+        "away_win_pct": away_win_pct,
+        "home_model_proj": home_model_proj,
+        "away_model_proj": away_model_proj,
+        "home_floor": round(float(np.percentile(home_sims, 10)), 1),
+        "home_ceiling": round(float(np.percentile(home_sims, 90)), 1),
+        "away_floor": round(float(np.percentile(away_sims, 10)), 1),
+        "away_ceiling": round(float(np.percentile(away_sims, 90)), 1),
+        "home_details": pd.DataFrame(home_details),
+        "away_details": pd.DataFrame(away_details),
+        "home_sims": home_sims,
+        "away_sims": away_sims,
     }
 
 
@@ -470,13 +768,9 @@ espn_league_id = st.sidebar.text_input(
     placeholder="Found in your ESPN league URL (leagueId=...)",
 )
 
-with st.sidebar.expander("🔒 Private League Cookies (Optional)"):
-    st.caption(
-        "If your ESPN league is private, open ESPN Fantasy in Chrome/Edge → DevTools (`F12`) → "
-        "**Application → Cookies → fantasy.espn.com** and paste `espn_s2` and `SWID`."
-    )
-    espn_s2_cookie = st.text_input("espn_s2", type="password")
-    swid_cookie = st.text_input("SWID (include curly braces { })", placeholder="{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}")
+with st.sidebar.expander("🔒 Saved Private League Cookies", expanded=False):
+    espn_s2_cookie = st.text_input("espn_s2", value=DEFAULT_ESPN_S2, type="password")
+    swid_cookie = st.text_input("SWID", value=DEFAULT_SWID)
 
 if st.sidebar.button("🔄 Refresh Live Data"):
     st.cache_data.clear()
@@ -505,6 +799,7 @@ if raw_stats.empty:
 skill_stats = raw_stats[raw_stats["position"].isin(["QB", "RB", "WR", "TE"])].copy()
 skill_stats["fantasy_pts"] = compute_fantasy_points(skill_stats, ppr_weight=ppr_val, pass_td_pts=pass_td_val)
 skill_stats["norm_name"] = skill_stats["player_display_name"].apply(normalize_name)
+max_season_week = int(skill_stats["week"].max())
 dvp_table = compute_defense_vs_position(skill_stats)
 
 norm_to_display = skill_stats.groupby("norm_name")["player_display_name"].first().to_dict()
@@ -520,7 +815,7 @@ all_players = player_totals["player_display_name"].dropna().unique().tolist()
 espn_data = None
 my_roster_display_names = []
 my_team_obj = None
-espn_injury_map = {}
+espn_meta_map = {}
 
 if espn_league_id.strip().isdigit():
     espn_data = load_espn_league(
@@ -531,7 +826,7 @@ if espn_league_id.strip().isdigit():
         week=int(target_week),
     )
     if espn_data["ok"]:
-        espn_injury_map = espn_data["injury_lookup"]
+        espn_meta_map = espn_data["player_meta"]
         team_names = list(espn_data["teams"].keys())
         if team_names:
             selected_espn_team = st.sidebar.selectbox("Select Your ESPN Team", team_names)
@@ -551,15 +846,156 @@ if espn_league_id.strip().isdigit():
 # ---------------------------------------------------------
 # Navigation Tabs
 # ---------------------------------------------------------
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
+tab_scoreboard, tab1, tab2, tab3, tab4, tab5 = st.tabs(
     [
-        "📋 Auto-Lineup & Matchup",
+        "🏟️ League Scoreboard & Win Odds",
+        "📋 Auto-Lineup Optimizer",
         "⚔️ Head-to-Head Start/Sit",
         "📅 Playoff Schedule (Wks 15–17)",
         "💎 ESPN Waiver Wire Gems",
         "🛡️ Defense vs. Position (DvP)",
     ]
 )
+
+# =========================================================
+# TAB 0: ESPN-STYLE LEAGUE SCOREBOARD & MONTE CARLO WIN ODDS
+# =========================================================
+with tab_scoreboard:
+    st.subheader(f"🏟️ Week {target_week} League Scoreboard & 10,000-Sim Win Probability")
+    st.caption(
+        "Simulates **10,000 games per matchup** using each starter's historical volatility (right-skewed Gamma variance), "
+        "Defense vs. Position (DvP) multipliers, Vegas implied totals, weather penalties, and ESPN depth-chart anchors."
+    )
+
+    if espn_data and espn_data["ok"] and espn_data["matchups"]:
+        matchups_list = espn_data["matchups"]
+        cols = st.columns(2)
+
+        for idx, m in enumerate(matchups_list):
+            if m["away_team"] == "BYE" or m["home_team"] == "BYE":
+                bye_team = m["home_team"] if m["away_team"] == "BYE" else m["away_team"]
+                with cols[idx % 2]:
+                    st.markdown(
+                        f"""
+                        <div class="espn-card">
+                            <div class="espn-header"><span>PLAYOFF BYE WEEK</span><span>100.0% ADVANCE</span></div>
+                            <div class="espn-row">
+                                <div><div class="team-title">{bye_team}</div><div class="team-sub">First-Round Bye</div></div>
+                                <div class="score-box"><div class="proj-score">BYE</div></div>
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                continue
+
+            sim = simulate_matchup_win_prob(
+                home_lineup=m["home_lineup"],
+                away_lineup=m["away_lineup"],
+                home_espn_proj=m["home_proj"],
+                away_espn_proj=m["away_proj"],
+                home_live_score=m["home_score"],
+                away_live_score=m["away_score"],
+                skill_stats=skill_stats,
+                schedules=schedules,
+                dvp_table=dvp_table,
+                espn_meta_map=espn_meta_map,
+                norm_to_display=norm_to_display,
+                target_week=int(target_week),
+                max_season_week=max_season_week,
+            )
+
+            away_pct = sim["away_win_pct"]
+            home_pct = sim["home_win_pct"]
+            underdog_pct = min(away_pct, home_pct)
+
+            if underdog_pct >= 38.0:
+                status_badge = '<span class="badge-upset">🔥 TOSS-UP / UPSET ALERT</span>'
+            elif max(away_pct, home_pct) >= 80.0:
+                status_badge = '<span class="badge-lock">🔒 HEAVY FAVORITE</span>'
+            else:
+                status_badge = "<span>WEEK " + str(target_week) + " MATCHUP</span>"
+
+            with cols[idx % 2]:
+                st.markdown(
+                    f"""
+                    <div class="espn-card">
+                        <div class="espn-header">
+                            <span>ESPN FANTASYCAST • 10K MONTE CARLO</span>
+                            {status_badge}
+                        </div>
+                        <div class="espn-row">
+                            <div>
+                                <div class="team-title">🔵 {m['away_team']} <span class="team-sub">({m['away_record']})</span></div>
+                                <div class="team-sub">10%–90% Range: {sim['away_floor']} – {sim['away_ceiling']} pts</div>
+                            </div>
+                            <div class="score-box">
+                                <div class="proj-score">{sim['away_model_proj']}</div>
+                                <div class="espn-ref">ESPN Proj: {round(m['away_proj'], 1)} | Live: {round(m['away_score'], 1)}</div>
+                            </div>
+                        </div>
+                        <div class="espn-row" style="margin-top: 10px;">
+                            <div>
+                                <div class="team-title">🔴 {m['home_team']} <span class="team-sub">({m['home_record']})</span></div>
+                                <div class="team-sub">10%–90% Range: {sim['home_floor']} – {sim['home_ceiling']} pts</div>
+                            </div>
+                            <div class="score-box">
+                                <div class="proj-score">{sim['home_model_proj']}</div>
+                                <div class="espn-ref">ESPN Proj: {round(m['home_proj'], 1)} | Live: {round(m['home_score'], 1)}</div>
+                            </div>
+                        </div>
+                        <div class="prob-labels">
+                            <span style="color:#4da3ff;">{m['away_team']}: {away_pct}%</span>
+                            <span style="color:#ff5252;">{m['home_team']}: {home_pct}%</span>
+                        </div>
+                        <div class="prob-bar-bg">
+                            <div class="prob-bar-away" style="width: {away_pct}%;"></div>
+                            <div class="prob-bar-home" style="width: {home_pct}%;"></div>
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                with st.expander(f"📊 Inspect Lineups & Score Distribution: {m['away_team']} vs. {m['home_team']}"):
+                    sub_c1, sub_c2 = st.columns(2)
+                    with sub_c1:
+                        st.markdown(f"**🔵 {m['away_team']} Starters**")
+                        if not sim["away_details"].empty:
+                            st.dataframe(sim["away_details"], use_container_width=True, hide_index=True)
+                    with sub_c2:
+                        st.markdown(f"**🔴 {m['home_team']} Starters**")
+                        if not sim["home_details"].empty:
+                            st.dataframe(sim["home_details"], use_container_width=True, hide_index=True)
+
+                    # Overlapping outcome density plot
+                    dist_df = pd.DataFrame(
+                        {
+                            "Projected Total": np.concatenate([sim["away_sims"], sim["home_sims"]]),
+                            "Team": [m["away_team"]] * len(sim["away_sims"]) + [m["home_team"]] * len(sim["home_sims"]),
+                        }
+                    )
+                    fig_dist = px.histogram(
+                        dist_df,
+                        x="Projected Total",
+                        color="Team",
+                        barmode="overlay",
+                        nbins=45,
+                        opacity=0.65,
+                        color_discrete_map={m["away_team"]: "#4da3ff", m["home_team"]: "#ff5252"},
+                    )
+                    fig_dist.update_layout(
+                        height=250,
+                        margin=dict(l=10, r=10, t=20, b=10),
+                        yaxis_title="Simulated Outcomes",
+                        xaxis_title="Simulated Team Score",
+                    )
+                    st.plotly_chart(fig_dist, use_container_width=True)
+    else:
+        st.info(
+            "👈 Enter your **ESPN League ID** in the left sidebar to load every Week "
+            f"{target_week} matchup around your league with ESPN-style win probability bars!"
+        )
 
 # =========================================================
 # TAB 1: FULL ESPN ROSTER OPTIMIZER & OPPONENT MATCHUP
@@ -583,29 +1019,10 @@ with tab1:
         sort_col = "Ceiling (85%)"
 
     if my_roster_display_names:
-        if espn_data and espn_data["matchups"] and my_team_obj:
-            t_short = my_team_obj["team_name"]
-            for m in espn_data["matchups"]:
-                if m["home_team"] == t_short or m["away_team"] == t_short:
-                    opp_name = m["away_team"] if m["home_team"] == t_short else m["home_team"]
-                    my_espn_p = m["home_proj"] if m["home_team"] == t_short else m["away_proj"]
-                    opp_espn_p = m["away_proj"] if m["home_team"] == t_short else m["home_proj"]
-                    diff_proj = round(float(my_espn_p) - float(opp_espn_p), 1)
-                    hint = (
-                        "You're favored — consider **Safe Floor** mode!"
-                        if diff_proj >= 8
-                        else "You're an underdog — consider **Boom Ceiling** mode!"
-                        if diff_proj <= -8
-                        else "Tight matchup — **Balanced** mode recommended."
-                    )
-                    st.info(
-                        f"**Week {target_week} ESPN Matchup:** `{t_short}` (ESPN Proj: **{my_espn_p}**) vs. "
-                        f"`{opp_name}` (ESPN Proj: **{opp_espn_p}**) • {hint}"
-                    )
-                    break
-
         roster_evals = [
-            evaluate_player(name, skill_stats, schedules, dvp_table, espn_injury_map, int(target_week))
+            evaluate_player(
+                name, skill_stats, schedules, dvp_table, espn_meta_map, int(target_week), max_season_week
+            )
             for name in my_roster_display_names
         ]
         roster_evals = [e for e in roster_evals if e is not None]
@@ -619,14 +1036,15 @@ with tab1:
                 "Recommended Slot",
                 "Player",
                 "Pos",
+                "Role",
                 "Matchup",
                 "DvP Rank",
                 "Vegas & Weather",
                 "Status",
+                "ESPN Proj",
                 "Projected Pts",
                 "Floor (25%)",
                 "Ceiling (85%)",
-                "Boom %",
             ]
             st.dataframe(starters_df[starter_cols], use_container_width=True, hide_index=True)
 
@@ -635,10 +1053,12 @@ with tab1:
                 bench_cols = [
                     "Player",
                     "Pos",
+                    "Role",
                     "Matchup",
                     "DvP Rank",
                     "Vegas & Weather",
                     "Status",
+                    "ESPN Proj",
                     "Projected Pts",
                     "Floor (25%)",
                     "Ceiling (85%)",
@@ -646,8 +1066,8 @@ with tab1:
                 st.dataframe(bench_df[bench_cols], use_container_width=True, hide_index=True)
     else:
         st.info(
-            "👈 Enter your **ESPN League ID** in the left sidebar to auto-import your entire roster and generate "
-            "an optimal starting lineup—or use the **Head-to-Head Start/Sit** tab to manually compare any players."
+            "👈 Enter your **ESPN League ID** in the left sidebar to auto-import your roster and generate "
+            "your optimal starting lineup."
         )
 
 # =========================================================
@@ -668,7 +1088,9 @@ with tab2:
         st.info("Select at least **2 players** above to compare.")
     else:
         evals = [
-            evaluate_player(name, skill_stats, schedules, dvp_table, espn_injury_map, int(target_week))
+            evaluate_player(
+                name, skill_stats, schedules, dvp_table, espn_meta_map, int(target_week), max_season_week
+            )
             for name in selected_players
         ]
         evals = [e for e in evals if e is not None]
@@ -681,22 +1103,23 @@ with tab2:
         st.success(
             f"### ✅ Start **{winner['Player']}** ({winner['Pos']} - {winner['Team']})\n"
             f"**{sort_col}:** `{winner[sort_col]} pts` (+{edge} over **{runner_up['Player']}**) | "
-            f"**Matchup:** `{winner['Matchup']}` ({winner['DvP Rank']}) | "
+            f"**Role:** `{winner['Role']}` | **Matchup:** `{winner['Matchup']}` ({winner['DvP Rank']}) | "
             f"**Environment:** `{winner['Vegas & Weather']}`"
         )
 
         comp_cols = [
             "Player",
             "Pos",
+            "Role",
             "Matchup",
             "DvP Rank",
             "Vegas & Weather",
             "Status",
+            "ESPN Proj",
             "Projected Pts",
             "Floor (25%)",
             "Ceiling (85%)",
             "Boom %",
-            "Bust %",
             "Last 4 Avg",
             "Targets (L4)",
             "Carries (L4)",
@@ -766,8 +1189,7 @@ with tab4:
     st.subheader("💎 ESPN Waiver Wire Breakouts & Playoff Stashes")
     pos_waiver = st.selectbox("Filter Position", ["ALL", "RB", "WR", "TE", "QB"], key="waiver_pos")
 
-    max_wk = int(skill_stats["week"].max())
-    recent_3 = skill_stats[skill_stats["week"] >= max_wk - 2].copy()
+    recent_3 = skill_stats[skill_stats["week"] >= max_season_week - 2].copy()
     if "targets" not in recent_3.columns:
         recent_3["targets"] = 0.0
     if "carries" not in recent_3.columns:
