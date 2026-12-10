@@ -2,7 +2,6 @@ import unicodedata
 import re
 import streamlit as st
 import nflreadpy as nfl
-import polars as pl
 import pandas as pd
 import numpy as np
 import requests
@@ -23,7 +22,7 @@ st.set_page_config(
 # Name Normalization & Data Loading
 # ---------------------------------------------------------
 def normalize_name(name: str) -> str:
-    """Normalize player names (strip suffixes like Jr./III/Sr., punctuation, accents) for ESPN <-> nflverse matching."""
+    """Normalize player names for matching between ESPN and nflverse."""
     if not isinstance(name, str):
         return ""
     name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("utf-8")
@@ -47,15 +46,43 @@ def get_nfl_state():
 
 @st.cache_data(ttl=3600)
 def load_nfl_data(season: int):
-    """Load latest weekly player stats and schedules (Vegas lines & weather) via nflreadpy."""
-    stats_pl = nfl.load_player_stats(seasons=[season], summary_level="week")
-    sched_pl = nfl.load_schedules(seasons=[season])
-    return stats_pl.to_pandas(), sched_pl.to_pandas()
+    """Safely load weekly player stats and schedules via nflreadpy."""
+    try:
+        stats_raw = nfl.load_player_stats(seasons=[season])
+    except TypeError:
+        stats_raw = nfl.load_player_stats([season])
+
+    try:
+        sched_raw = nfl.load_schedules(seasons=[season])
+    except TypeError:
+        sched_raw = nfl.load_schedules([season])
+
+    stats_df = stats_raw.to_pandas() if hasattr(stats_raw, "to_pandas") else pd.DataFrame(stats_raw)
+    sched_df = sched_raw.to_pandas() if hasattr(sched_raw, "to_pandas") else pd.DataFrame(sched_raw)
+
+    # Standardize key column names across nflverse schema versions
+    if "player_display_name" not in stats_df.columns:
+        if "player_name" in stats_df.columns:
+            stats_df["player_display_name"] = stats_df["player_name"]
+        elif "full_name" in stats_df.columns:
+            stats_df["player_display_name"] = stats_df["full_name"]
+
+    if "recent_team" not in stats_df.columns:
+        if "team" in stats_df.columns:
+            stats_df["recent_team"] = stats_df["team"]
+        else:
+            stats_df["recent_team"] = "FA"
+
+    # Keep regular season weeks (1-18) if season_type exists
+    if "season_type" in stats_df.columns:
+        stats_df = stats_df[stats_df["season_type"] == "REG"].copy()
+
+    return stats_df, sched_df
 
 
 @st.cache_data(ttl=600)
 def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "", week: int = 15):
-    """Connect to a public or private ESPN Fantasy Football league and extract teams, rosters, free agents, and matchups."""
+    """Connect to a public or private ESPN Fantasy Football league safely."""
     try:
         if espn_s2.strip() and swid.strip():
             league = EspnLeague(league_id=league_id, year=year, espn_s2=espn_s2.strip(), swid=swid.strip())
@@ -66,15 +93,26 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
         injury_lookup = {}
 
         for team in league.teams:
-            t_name = f"{team.team_name} ({team.owner})" if getattr(team, "owner", None) else team.team_name
+            # Handle espn-api variations in owner field
+            owner_str = ""
+            if getattr(team, "owner", None):
+                owner_str = str(team.owner)
+            elif getattr(team, "owners", None) and isinstance(team.owners, list) and len(team.owners) > 0:
+                first_owner = team.owners[0]
+                if isinstance(first_owner, dict):
+                    owner_str = first_owner.get("displayName", "")
+                else:
+                    owner_str = str(first_owner)
+
+            t_name = f"{team.team_name} ({owner_str})" if owner_str else str(team.team_name)
             roster_list = []
-            for p in team.roster:
-                norm = normalize_name(p.name)
+            for p in getattr(team, "roster", []):
+                norm = normalize_name(getattr(p, "name", ""))
                 inj = getattr(p, "injuryStatus", "ACTIVE") or "ACTIVE"
                 injury_lookup[norm] = inj
                 roster_list.append(
                     {
-                        "name": p.name,
+                        "name": getattr(p, "name", "Unknown"),
                         "norm_name": norm,
                         "pos": getattr(p, "position", ""),
                         "pro_team": getattr(p, "proTeam", ""),
@@ -84,25 +122,25 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
                     }
                 )
             teams_data[t_name] = {
-                "team_id": team.team_id,
-                "team_name": team.team_name,
-                "wins": team.wins,
-                "losses": team.losses,
+                "team_id": getattr(team, "team_id", 0),
+                "team_name": getattr(team, "team_name", t_name),
+                "wins": getattr(team, "wins", 0),
+                "losses": getattr(team, "losses", 0),
                 "roster": roster_list,
             }
 
-        # Pull top available ESPN Free Agents across skill positions
+        # Pull available ESPN Free Agents across skill positions
         free_agents = []
         for pos in ["QB", "RB", "WR", "TE"]:
             try:
                 fas = league.free_agents(week=week, size=40, position=pos)
                 for p in fas:
-                    norm = normalize_name(p.name)
+                    norm = normalize_name(getattr(p, "name", ""))
                     inj = getattr(p, "injuryStatus", "ACTIVE") or "ACTIVE"
                     injury_lookup[norm] = inj
                     free_agents.append(
                         {
-                            "name": p.name,
+                            "name": getattr(p, "name", "Unknown"),
                             "norm_name": norm,
                             "pos": pos,
                             "pro_team": getattr(p, "proTeam", ""),
@@ -119,8 +157,8 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
         try:
             box_scores = league.box_scores(week)
             for b in box_scores:
-                home_name = b.home_team.team_name if b.home_team else "BYE"
-                away_name = b.away_team.team_name if b.away_team else "BYE"
+                home_name = b.home_team.team_name if getattr(b, "home_team", None) else "BYE"
+                away_name = b.away_team.team_name if getattr(b, "away_team", None) else "BYE"
                 matchups.append(
                     {
                         "home_team": home_name,
@@ -132,9 +170,10 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
         except Exception:
             pass
 
+        league_title = getattr(getattr(league, "settings", None), "name", f"League {league_id}")
         return {
             "ok": True,
-            "league_name": getattr(league.settings, "name", f"League {league_id}"),
+            "league_name": league_title,
             "teams": teams_data,
             "free_agents": pd.DataFrame(free_agents),
             "injury_lookup": injury_lookup,
@@ -149,12 +188,14 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
 # ---------------------------------------------------------
 def compute_fantasy_points(df: pd.DataFrame, ppr_weight: float = 1.0, pass_td_pts: float = 4.0) -> pd.Series:
     def col(name):
-        return df[name].fillna(0) if name in df.columns else 0
+        return pd.to_numeric(df[name], errors="coerce").fillna(0) if name in df.columns else 0
+
+    ints = col("passing_interceptions") if "passing_interceptions" in df.columns else col("interceptions")
 
     return (
         col("passing_yards") * 0.04
         + col("passing_tds") * pass_td_pts
-        - col("passing_interceptions") * 2.0
+        - ints * 2.0
         + col("rushing_yards") * 0.1
         + col("rushing_tds") * 6.0
         + col("receptions") * ppr_weight
@@ -178,7 +219,7 @@ def get_game_environment(team: str, week: int, sched_df: pd.DataFrame) -> dict:
         "environment_alert": "N/A",
         "env_multiplier": 1.0,
     }
-    if sched_df.empty or not team:
+    if sched_df.empty or not team or "week" not in sched_df.columns:
         return default
 
     wk_games = sched_df[sched_df["week"] == week]
@@ -215,10 +256,10 @@ def get_game_environment(team: str, week: int, sched_df: pd.DataFrame) -> dict:
         env_mult += 0.02
     else:
         if pd.notna(wind) and float(wind) >= 15:
-            alerts.append(f"💨 Wind ({int(wind)} mph)")
+            alerts.append(f"💨 Wind ({int(float(wind))} mph)")
             env_mult -= 0.06
         if pd.notna(temp) and float(temp) <= 25:
-            alerts.append(f"🥶 Cold ({int(temp)}°F)")
+            alerts.append(f"🥶 Cold ({int(float(temp))}°F)")
             env_mult -= 0.03
 
     if implied_total >= 26.5:
@@ -270,8 +311,11 @@ def compute_playoff_sos(team: str, pos: str, sched_df: pd.DataFrame, dvp_df: pd.
         if not opp:
             matchups.append(f"W{wk}: BYE")
             continue
-        m_row = dvp_df[(dvp_df["opponent_team"] == opp) & (dvp_df["position"] == pos)]
-        rank = int(round(m_row.iloc[0]["def_rank"])) if not m_row.empty else 16
+        if not dvp_df.empty:
+            m_row = dvp_df[(dvp_df["opponent_team"] == opp) & (dvp_df["position"] == pos)]
+            rank = int(round(m_row.iloc[0]["def_rank"])) if not m_row.empty else 16
+        else:
+            rank = 16
         ranks.append(rank)
         matchups.append(f"W{wk}: {env['matchup_label']} (#{rank})")
 
@@ -300,25 +344,25 @@ def evaluate_player(
 
     latest_row = p_games.iloc[-1]
     pos = latest_row["position"]
-    team = latest_row.get("recent_team") or latest_row.get("team")
+    team = latest_row.get("recent_team", "FA")
 
     norm = normalize_name(player_name)
     raw_status = espn_injury_map.get(norm, "ACTIVE").upper()
     status_display = "Healthy" if raw_status in {"ACTIVE", "NORMAL"} else raw_status.title()
 
-    season_avg = p_games["fantasy_pts"].mean()
+    season_avg = float(p_games["fantasy_pts"].mean())
     last4 = p_games.tail(4)
-    recent_avg = last4["fantasy_pts"].mean()
-    floor_pts = p_games["fantasy_pts"].quantile(0.25)
-    ceiling_pts = p_games["fantasy_pts"].quantile(0.85)
+    recent_avg = float(last4["fantasy_pts"].mean())
+    floor_pts = float(p_games["fantasy_pts"].quantile(0.25))
+    ceiling_pts = float(p_games["fantasy_pts"].quantile(0.85))
 
     boom_thresh = {"QB": 24.0, "RB": 18.0, "WR": 18.0, "TE": 14.0}.get(pos, 18.0)
     bust_thresh = {"QB": 12.0, "RB": 8.0, "WR": 8.0, "TE": 5.0}.get(pos, 8.0)
     boom_pct = round((p_games["fantasy_pts"] >= boom_thresh).mean() * 100, 0)
     bust_pct = round((p_games["fantasy_pts"] <= bust_thresh).mean() * 100, 0)
 
-    avg_targets = last4["targets"].mean() if "targets" in last4.columns else 0.0
-    avg_carries = last4["carries"].mean() if "carries" in last4.columns else 0.0
+    avg_targets = float(last4["targets"].mean()) if "targets" in last4.columns else 0.0
+    avg_carries = float(last4["carries"].mean()) if "carries" in last4.columns else 0.0
 
     env = get_game_environment(team, target_week, sched_df)
     opp = env["opp"]
@@ -342,6 +386,8 @@ def evaluate_player(
 
     sos_rank, sos_grade, sos_details = compute_playoff_sos(team, pos, sched_df, dvp_df)
 
+    hist_cols = [c for c in ["week", "opponent_team", "fantasy_pts"] if c in p_games.columns]
+
     return {
         "Player": player_name,
         "Pos": pos,
@@ -361,7 +407,7 @@ def evaluate_player(
         "Carries (L4)": round(avg_carries, 1),
         "Playoff SOS": sos_grade,
         "Playoff Schedule (W15-17)": sos_details,
-        "history": p_games[["week", "opponent_team", "fantasy_pts"]],
+        "history": p_games[hist_cols],
     }
 
 
@@ -445,8 +491,12 @@ st.caption(
     f"Season **{season_input}** | Evaluating **Week {target_week}** | {scoring_format} • {pass_td_format}"
 )
 
-with st.spinner("Loading 2026 player stats, Vegas lines, weather alerts, and ESPN league data..."):
-    raw_stats, schedules = load_nfl_data(season_input)
+try:
+    with st.spinner("Loading 2026 player stats, Vegas lines, and weather alerts..."):
+        raw_stats, schedules = load_nfl_data(int(season_input))
+except Exception as e:
+    st.error(f"Failed to load NFL stats via `nflreadpy`: {e}")
+    st.stop()
 
 if raw_stats.empty:
     st.error("No player statistics found for the selected season.")
@@ -457,11 +507,7 @@ skill_stats["fantasy_pts"] = compute_fantasy_points(skill_stats, ppr_weight=ppr_
 skill_stats["norm_name"] = skill_stats["player_display_name"].apply(normalize_name)
 dvp_table = compute_defense_vs_position(skill_stats)
 
-norm_to_display = (
-    skill_stats.groupby("norm_name")["player_display_name"]
-    .first()
-    .to_dict()
-)
+norm_to_display = skill_stats.groupby("norm_name")["player_display_name"].first().to_dict()
 
 player_totals = (
     skill_stats.groupby("player_display_name", as_index=False)["fantasy_pts"]
@@ -487,22 +533,20 @@ if espn_league_id.strip().isdigit():
     if espn_data["ok"]:
         espn_injury_map = espn_data["injury_lookup"]
         team_names = list(espn_data["teams"].keys())
-        selected_espn_team = st.sidebar.selectbox("Select Your ESPN Team", team_names)
-        my_team_obj = espn_data["teams"][selected_espn_team]
+        if team_names:
+            selected_espn_team = st.sidebar.selectbox("Select Your ESPN Team", team_names)
+            my_team_obj = espn_data["teams"][selected_espn_team]
 
-        for p in my_team_obj["roster"]:
-            matched_display = norm_to_display.get(p["norm_name"])
-            if matched_display:
-                my_roster_display_names.append(matched_display)
+            for p in my_team_obj["roster"]:
+                matched_display = norm_to_display.get(p["norm_name"])
+                if matched_display and matched_display not in my_roster_display_names:
+                    my_roster_display_names.append(matched_display)
 
-        st.sidebar.success(
-            f"Connected to **{espn_data['league_name']}** ({my_team_obj['wins']}-{my_team_obj['losses']})"
-        )
+            st.sidebar.success(
+                f"Connected to **{espn_data['league_name']}** ({my_team_obj['wins']}-{my_team_obj['losses']})"
+            )
     else:
-        st.sidebar.error(
-            f"Could not connect to ESPN League `{espn_league_id}`. "
-            "If your league is private, enter `espn_s2` and `SWID` above."
-        )
+        st.sidebar.error(f"ESPN Connection Error: {espn_data['error']}")
 
 # ---------------------------------------------------------
 # Navigation Tabs
@@ -539,7 +583,6 @@ with tab1:
         sort_col = "Ceiling (85%)"
 
     if my_roster_display_names:
-        # Show ESPN Head-to-Head Matchup Banner if available
         if espn_data and espn_data["matchups"] and my_team_obj:
             t_short = my_team_obj["team_name"]
             for m in espn_data["matchups"]:
@@ -547,7 +590,7 @@ with tab1:
                     opp_name = m["away_team"] if m["home_team"] == t_short else m["home_team"]
                     my_espn_p = m["home_proj"] if m["home_team"] == t_short else m["away_proj"]
                     opp_espn_p = m["away_proj"] if m["home_team"] == t_short else m["home_proj"]
-                    diff_proj = round(my_espn_p - opp_espn_p, 1)
+                    diff_proj = round(float(my_espn_p) - float(opp_espn_p), 1)
                     hint = (
                         "You're favored — consider **Safe Floor** mode!"
                         if diff_proj >= 8
@@ -562,34 +605,18 @@ with tab1:
                     break
 
         roster_evals = [
-            evaluate_player(name, skill_stats, schedules, dvp_table, espn_injury_map, target_week)
+            evaluate_player(name, skill_stats, schedules, dvp_table, espn_injury_map, int(target_week))
             for name in my_roster_display_names
         ]
         roster_evals = [e for e in roster_evals if e is not None]
 
-        starters_df, bench_df = optimize_espn_lineup(roster_evals, sort_metric=sort_col)
+        if roster_evals:
+            starters_df, bench_df = optimize_espn_lineup(roster_evals, sort_metric=sort_col)
+            total_model_proj = round(starters_df["Projected Pts"].sum(), 2)
+            st.success(f"### 🏆 Recommended Starting Lineup (Model Projected Total: **{total_model_proj} pts**)")
 
-        total_model_proj = round(starters_df["Projected Pts"].sum(), 2)
-        st.success(f"### 🏆 Recommended Starting Lineup (Model Projected Total: **{total_model_proj} pts**)")
-
-        starter_cols = [
-            "Recommended Slot",
-            "Player",
-            "Pos",
-            "Matchup",
-            "DvP Rank",
-            "Vegas & Weather",
-            "Status",
-            "Projected Pts",
-            "Floor (25%)",
-            "Ceiling (85%)",
-            "Boom %",
-        ]
-        st.dataframe(starters_df[starter_cols], use_container_width=True, hide_index=True)
-
-        if not bench_df.empty:
-            st.markdown("#### 🪑 Recommended Bench")
-            bench_cols = [
+            starter_cols = [
+                "Recommended Slot",
                 "Player",
                 "Pos",
                 "Matchup",
@@ -599,8 +626,24 @@ with tab1:
                 "Projected Pts",
                 "Floor (25%)",
                 "Ceiling (85%)",
+                "Boom %",
             ]
-            st.dataframe(bench_df[bench_cols], use_container_width=True, hide_index=True)
+            st.dataframe(starters_df[starter_cols], use_container_width=True, hide_index=True)
+
+            if not bench_df.empty:
+                st.markdown("#### 🪑 Recommended Bench")
+                bench_cols = [
+                    "Player",
+                    "Pos",
+                    "Matchup",
+                    "DvP Rank",
+                    "Vegas & Weather",
+                    "Status",
+                    "Projected Pts",
+                    "Floor (25%)",
+                    "Ceiling (85%)",
+                ]
+                st.dataframe(bench_df[bench_cols], use_container_width=True, hide_index=True)
     else:
         st.info(
             "👈 Enter your **ESPN League ID** in the left sidebar to auto-import your entire roster and generate "
@@ -625,7 +668,7 @@ with tab2:
         st.info("Select at least **2 players** above to compare.")
     else:
         evals = [
-            evaluate_player(name, skill_stats, schedules, dvp_table, espn_injury_map, target_week)
+            evaluate_player(name, skill_stats, schedules, dvp_table, espn_injury_map, int(target_week))
             for name in selected_players
         ]
         evals = [e for e in evals if e is not None]
@@ -695,13 +738,11 @@ with tab2:
 # =========================================================
 with tab3:
     st.subheader("📅 Fantasy Playoff Matchup Roadmap (Weeks 15–17)")
-    st.caption("Evaluate your roster's path through the fantasy playoffs (Quarterfinals, Semifinals, Championship).")
-
     pool = my_roster_display_names if my_roster_display_names else all_players[:30]
     sos_rows = []
     for name in pool:
         p_info = skill_stats[skill_stats["player_display_name"] == name].iloc[-1]
-        team = p_info.get("recent_team") or p_info.get("team")
+        team = p_info.get("recent_team", "FA")
         pos = p_info["position"]
         avg_rk, grade, details = compute_playoff_sos(team, pos, schedules, dvp_table)
         sos_rows.append(
@@ -726,7 +767,11 @@ with tab4:
     pos_waiver = st.selectbox("Filter Position", ["ALL", "RB", "WR", "TE", "QB"], key="waiver_pos")
 
     max_wk = int(skill_stats["week"].max())
-    recent_3 = skill_stats[skill_stats["week"] >= max_wk - 2]
+    recent_3 = skill_stats[skill_stats["week"] >= max_wk - 2].copy()
+    if "targets" not in recent_3.columns:
+        recent_3["targets"] = 0.0
+    if "carries" not in recent_3.columns:
+        recent_3["carries"] = 0.0
 
     surge_df = (
         recent_3.groupby(["player_display_name", "norm_name", "position", "recent_team"], as_index=False)
@@ -792,15 +837,17 @@ with tab4:
 # =========================================================
 with tab5:
     st.subheader("🛡️ Defense vs. Position (DvP) Matchup Matrix")
-    pivot_dvp = dvp_table.pivot(index="opponent_team", columns="position", values="avg_pts_allowed").round(1)
-    pivot_dvp = pivot_dvp[["QB", "RB", "WR", "TE"]]
+    if not dvp_table.empty:
+        pivot_dvp = dvp_table.pivot(index="opponent_team", columns="position", values="avg_pts_allowed").round(1)
+        valid_pos = [c for c in ["QB", "RB", "WR", "TE"] if c in pivot_dvp.columns]
+        pivot_dvp = pivot_dvp[valid_pos]
 
-    fig_heat = px.imshow(
-        pivot_dvp,
-        text_auto=True,
-        aspect="auto",
-        color_continuous_scale="RdYlGn",
-        labels=dict(x="Position", y="Defense", color="Avg Pts Allowed"),
-    )
-    fig_heat.update_layout(height=750, margin=dict(l=20, r=20, t=30, b=20))
-    st.plotly_chart(fig_heat, use_container_width=True)
+        fig_heat = px.imshow(
+            pivot_dvp,
+            text_auto=True,
+            aspect="auto",
+            color_continuous_scale="RdYlGn",
+            labels=dict(x="Position", y="Defense", color="Avg Pts Allowed"),
+        )
+        fig_heat.update_layout(height=750, margin=dict(l=20, r=20, t=30, b=20))
+        st.plotly_chart(fig_heat, use_container_width=True)
