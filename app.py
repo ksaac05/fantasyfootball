@@ -123,6 +123,13 @@ st.markdown(
         font-size: 0.75rem;
         font-weight: 700;
     }
+    .champ-banner {
+        background: linear-gradient(135deg, #1b2432 0%, #161b22 100%);
+        border: 1px solid #d4af37;
+        border-radius: 10px;
+        padding: 16px 20px;
+        margin-bottom: 16px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -190,7 +197,7 @@ def load_nfl_data(season: int):
 
 @st.cache_data(ttl=600)
 def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "", week: int = 15):
-    """Connect to ESPN Fantasy Football league and extract teams, rosters, box scores, and free agents."""
+    """Connect to ESPN Fantasy Football league and extract teams, standings, rosters, box scores, and free agents."""
     try:
         if espn_s2.strip() and swid.strip():
             league = EspnLeague(league_id=league_id, year=year, espn_s2=espn_s2.strip(), swid=swid.strip())
@@ -235,8 +242,16 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
                 "team_id": getattr(team, "team_id", 0),
                 "team_name": getattr(team, "team_name", t_name),
                 "owner": owner_str,
-                "wins": getattr(team, "wins", 0),
-                "losses": getattr(team, "losses", 0),
+                "wins": int(getattr(team, "wins", 0) or 0),
+                "losses": int(getattr(team, "losses", 0) or 0),
+                "ties": int(getattr(team, "ties", 0) or 0),
+                "points_for": float(getattr(team, "points_for", 0.0) or 0.0),
+                "standing": int(getattr(team, "standing", 99) or 99),
+                "playoff_pct": float(getattr(team, "playoff_pct", 0.0) or 0.0),
+                "schedule": [
+                    getattr(opp, "team_name", None) if opp else None
+                    for opp in getattr(team, "schedule", [])
+                ],
                 "roster": roster_list,
             }
 
@@ -268,7 +283,6 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
             except Exception:
                 pass
 
-        # Detailed box scores including active starters, live points, and projected points
         matchups = []
         try:
             box_scores = league.box_scores(week)
@@ -307,15 +321,23 @@ def load_espn_league(league_id: int, year: int, espn_s2: str = "", swid: str = "
                         "away_score": float(getattr(b, "away_score", 0.0) or 0.0),
                         "away_proj": float(getattr(b, "away_projected", 0.0) or 0.0),
                         "away_lineup": parse_lineup(getattr(b, "away_lineup", [])),
+                        "is_playoff": bool(getattr(b, "is_playoff", False)),
+                        "matchup_type": str(getattr(b, "matchup_type", "")),
                     }
                 )
         except Exception:
             pass
 
-        league_title = getattr(getattr(league, "settings", None), "name", f"League {league_id}")
+        settings = getattr(league, "settings", None)
+        league_title = getattr(settings, "name", f"League {league_id}")
+        reg_season_weeks = int(getattr(settings, "reg_season_count", 14) or 14)
+        playoff_team_count = int(getattr(settings, "playoff_team_count", 6) or 6)
+
         return {
             "ok": True,
             "league_name": league_title,
+            "reg_season_weeks": reg_season_weeks,
+            "playoff_team_count": playoff_team_count,
             "teams": teams_data,
             "free_agents": pd.DataFrame(free_agents),
             "player_meta": espn_player_meta,
@@ -584,6 +606,35 @@ def evaluate_player(
     }
 
 
+def optimize_espn_lineup(roster_evals: list, sort_metric: str = "Projected Pts"):
+    """Select the optimal standard ESPN starting lineup (1 QB, 2 RB, 2 WR, 1 TE, 1 FLEX)."""
+    df = pd.DataFrame(roster_evals).sort_values(sort_metric, ascending=False).copy()
+    used = set()
+    lineup = []
+
+    slots = [
+        ("QB", ["QB"]),
+        ("RB1", ["RB"]),
+        ("RB2", ["RB"]),
+        ("WR1", ["WR"]),
+        ("WR2", ["WR"]),
+        ("TE", ["TE"]),
+        ("FLEX (RB/WR/TE)", ["RB", "WR", "TE"]),
+    ]
+
+    for slot_label, eligible_pos in slots:
+        candidates = df[(df["Pos"].isin(eligible_pos)) & (~df["Player"].isin(used))]
+        if not candidates.empty:
+            pick = candidates.iloc[0]
+            used.add(pick["Player"])
+            row_dict = pick.to_dict()
+            row_dict["Recommended Slot"] = slot_label
+            lineup.append(row_dict)
+
+    bench = df[~df["Player"].isin(used)].copy()
+    return pd.DataFrame(lineup), bench
+
+
 def simulate_matchup_win_prob(
     home_lineup: list,
     away_lineup: list,
@@ -600,17 +651,11 @@ def simulate_matchup_win_prob(
     max_season_week: int,
     n_sims: int = 10000,
 ):
-    """
-    Run a 10,000-iteration Monte Carlo simulation for a head-to-head matchup using:
-    1) Actual points already scored by locked/live players
-    2) Model projections (recent form + DvP + Vegas/weather + ESPN depth-chart anchor) for remaining starters
-    3) Player-specific historical standard deviation & right-skewed boom distributions
-    """
+    """Run a 10,000-iteration Monte Carlo simulation for a head-to-head matchup."""
     rng = np.random.default_rng(seed=42 + target_week)
 
     def simulate_side(lineup_players, fallback_espn_proj, live_score):
         if not lineup_players:
-            # Fallback if box score lineup list isn't populated yet
             mean_val = max(live_score, fallback_espn_proj)
             samples = rng.normal(loc=mean_val, scale=18.0, size=n_sims)
             return np.clip(samples, 0, None), round(mean_val, 2), []
@@ -624,7 +669,6 @@ def simulate_matchup_win_prob(
             espn_p_proj = float(p.get("projected_points", 0.0))
             disp_name = norm_to_display.get(p["norm_name"])
 
-            # If player has already played (actual points > 0 and ESPN remaining proj <= actual), lock actuals
             if actual_pts > 0 and espn_p_proj <= actual_pts * 1.05:
                 total_samples += actual_pts
                 expected_total += actual_pts
@@ -632,15 +676,15 @@ def simulate_matchup_win_prob(
                     {
                         "Slot": p["slot"],
                         "Player": p["name"],
-                        "Status": "Final / Live",
+                        "Matchup": "Final / Live",
                         "Model Proj": round(actual_pts, 2),
                         "ESPN Proj": round(espn_p_proj, 2),
                     }
                 )
                 continue
 
-            if disp_name:
-                ev = evaluate_player(
+            ev = (
+                evaluate_player(
                     disp_name,
                     skill_stats,
                     schedules,
@@ -649,15 +693,15 @@ def simulate_matchup_win_prob(
                     target_week,
                     max_season_week,
                 )
-            else:
-                ev = None
+                if disp_name
+                else None
+            )
 
             if ev:
                 mu = float(ev["Projected Pts"])
                 sigma = max(2.5, float(ev["Volatility (SD)"]))
                 matchup_str = f"{ev['Matchup']} ({ev['DvP Rank']})"
             else:
-                # D/ST, K, or unmapped rookie -> use ESPN proj with positional variance
                 mu = espn_p_proj
                 sigma = 4.5 if p.get("pos") in {"D/ST", "DST", "K"} else 5.5
                 matchup_str = p.get("pos", "")
@@ -665,7 +709,6 @@ def simulate_matchup_win_prob(
             if mu <= 0.1:
                 player_sims = np.zeros(n_sims)
             else:
-                # Gamma distribution captures realistic fantasy right-skew (floor near 0, boom upside)
                 variance = sigma**2
                 shape = (mu**2) / variance
                 scale = variance / mu
@@ -709,33 +752,328 @@ def simulate_matchup_win_prob(
     }
 
 
-def optimize_espn_lineup(roster_evals: list, sort_metric: str = "Projected Pts"):
-    """Select the optimal standard ESPN starting lineup (1 QB, 2 RB, 2 WR, 1 TE, 1 FLEX)."""
-    df = pd.DataFrame(roster_evals).sort_values(sort_metric, ascending=False).copy()
-    used = set()
-    lineup = []
+def simulate_championship_odds(
+    espn_data: dict,
+    skill_stats: pd.DataFrame,
+    schedules: pd.DataFrame,
+    dvp_table: pd.DataFrame,
+    espn_meta_map: dict,
+    norm_to_display: dict,
+    target_week: int,
+    max_season_week: int,
+    n_sims: int = 5000,
+) -> pd.DataFrame:
+    """
+    Simulate the remaining regular season + full fantasy playoff bracket 5,000 times
+    to calculate every manager's weekly updating Championship Win Probability.
+    """
+    rng = np.random.default_rng(seed=2026 + target_week)
+    teams_dict = espn_data["teams"]
+    reg_weeks = espn_data.get("reg_season_weeks", 14)
+    playoff_spots = espn_data.get("playoff_team_count", 6)
 
-    slots = [
-        ("QB", ["QB"]),
-        ("RB1", ["RB"]),
-        ("RB2", ["RB"]),
-        ("WR1", ["WR"]),
-        ("WR2", ["WR"]),
-        ("TE", ["TE"]),
-        ("FLEX (RB/WR/TE)", ["RB", "WR", "TE"]),
-    ]
+    # 1. Compute every team's true weekly power rating (mean & SD) from their current optimal roster + K/DST baseline
+    team_profiles = {}
+    for _, t_obj in teams_dict.items():
+        short_name = t_obj["team_name"]
+        r_evals = []
+        for p in t_obj["roster"]:
+            disp = norm_to_display.get(p["norm_name"])
+            if disp:
+                ev = evaluate_player(
+                    disp, skill_stats, schedules, dvp_table, espn_meta_map, target_week, max_season_week
+                )
+                if ev:
+                    r_evals.append(ev)
 
-    for slot_label, eligible_pos in slots:
-        candidates = df[(df["Pos"].isin(eligible_pos)) & (~df["Player"].isin(used))]
-        if not candidates.empty:
-            pick = candidates.iloc[0]
-            used.add(pick["Player"])
-            row_dict = pick.to_dict()
-            row_dict["Recommended Slot"] = slot_label
-            lineup.append(row_dict)
+        if r_evals:
+            starters, _ = optimize_espn_lineup(r_evals, sort_metric="Projected Pts")
+            # Add ~15.5 pts for D/ST + K combined baseline
+            mean_pts = float(starters["Projected Pts"].sum()) + 15.5
+            var_sum = float((starters["Volatility (SD)"] ** 2).sum()) + (6.5**2)
+            sd_pts = max(12.0, float(np.sqrt(var_sum)))
+        else:
+            mean_pts = 110.0
+            sd_pts = 18.0
 
-    bench = df[~df["Player"].isin(used)].copy()
-    return pd.DataFrame(lineup), bench
+        team_profiles[short_name] = {
+            "team_name": short_name,
+            "owner": t_obj.get("owner", ""),
+            "record": f"{t_obj['wins']}-{t_obj['losses']}",
+            "wins": t_obj["wins"],
+            "points_for": t_obj["points_for"],
+            "standing": t_obj["standing"],
+            "schedule": t_obj.get("schedule", []),
+            "power_mean": round(mean_pts, 1),
+            "power_sd": round(sd_pts, 1),
+        }
+
+    all_team_names = list(team_profiles.keys())
+    n_teams = len(all_team_names)
+    if n_teams < 2:
+        return pd.DataFrame()
+
+    # Check if we are currently in the playoffs (either target_week > reg_weeks OR box_scores marked playoff)
+    matchups = espn_data.get("matchups", [])
+    in_playoffs = (target_week > reg_weeks) or any(m.get("is_playoff", False) for m in matchups)
+
+    # Pre-compute current week's exact matchup distribution if available
+    current_wk_win_probs = {}
+    current_wk_sims = {}
+    for m in matchups:
+        h_name, a_name = m["home_team"], m["away_team"]
+        if h_name != "BYE" and a_name != "BYE":
+            sim = simulate_matchup_win_prob(
+                home_lineup=m["home_lineup"],
+                away_lineup=m["away_lineup"],
+                home_espn_proj=m["home_proj"],
+                away_espn_proj=m["away_proj"],
+                home_live_score=m["home_score"],
+                away_live_score=m["away_score"],
+                skill_stats=skill_stats,
+                schedules=schedules,
+                dvp_table=dvp_table,
+                espn_meta_map=espn_meta_map,
+                norm_to_display=norm_to_display,
+                target_week=target_week,
+                max_season_week=max_season_week,
+                n_sims=n_sims,
+            )
+            current_wk_win_probs[(h_name, a_name)] = sim["home_win_pct"] / 100.0
+            current_wk_sims[h_name] = sim["home_sims"]
+            current_wk_sims[a_name] = sim["away_sims"]
+
+    playoff_counts = {t: 0 for t in all_team_names}
+    semis_counts = {t: 0 for t in all_team_names}
+    finals_counts = {t: 0 for t in all_team_names}
+    champ_counts = {t: 0 for t in all_team_names}
+
+    def draw_game_winner(team_a, team_b, use_current_week=False):
+        if team_a is None or team_a == "BYE":
+            return team_b
+        if team_b is None or team_b == "BYE":
+            return team_a
+
+        if use_current_week and team_a in current_wk_sims and team_b in current_wk_sims:
+            idx = rng.integers(0, n_sims)
+            return team_a if current_wk_sims[team_a][idx] >= current_wk_sims[team_b][idx] else team_b
+
+        pa = team_profiles[team_a]
+        pb = team_profiles[team_b]
+        score_a = rng.normal(pa["power_mean"], pa["power_sd"])
+        score_b = rng.normal(pb["power_mean"], pb["power_sd"])
+        return team_a if score_a >= score_b else team_b
+
+    # -----------------------------------------------------
+    # Run 5,000 Season / Playoff Simulations
+    # -----------------------------------------------------
+    for _ in range(n_sims):
+        if not in_playoffs:
+            # Simulate remaining regular season weeks (target_week .. reg_weeks)
+            sim_wins = {t: team_profiles[t]["wins"] for t in all_team_names}
+            sim_pf = {t: team_profiles[t]["points_for"] for t in all_team_names}
+
+            for wk in range(target_week, reg_weeks + 1):
+                visited = set()
+                for t in all_team_names:
+                    if t in visited:
+                        continue
+                    sched = team_profiles[t]["schedule"]
+                    opp = sched[wk - 1] if len(sched) >= wk else None
+                    if not opp or opp not in team_profiles:
+                        continue
+                    visited.add(t)
+                    visited.add(opp)
+
+                    if wk == target_week and t in current_wk_sims and opp in current_wk_sims:
+                        idx = rng.integers(0, n_sims)
+                        sa = current_wk_sims[t][idx]
+                        sb = current_wk_sims[opp][idx]
+                    else:
+                        sa = max(0.0, rng.normal(team_profiles[t]["power_mean"], team_profiles[t]["power_sd"]))
+                        sb = max(0.0, rng.normal(team_profiles[opp]["power_mean"], team_profiles[opp]["power_sd"]))
+
+                    sim_pf[t] += sa
+                    sim_pf[opp] += sb
+                    if sa >= sb:
+                        sim_wins[t] += 1
+                    else:
+                        sim_wins[opp] += 1
+
+            # Seed top N teams into playoffs
+            seeded = sorted(all_team_names, key=lambda x: (sim_wins[x], sim_pf[x]), reverse=True)
+            playoff_field = seeded[: min(playoff_spots, len(seeded))]
+            for t in playoff_field:
+                playoff_counts[t] += 1
+
+            # Playoff bracket from seeded field
+            if len(playoff_field) >= 6:
+                # 6-team bracket: #1 & #2 get BYE; #3 vs #6, #4 vs #5
+                s1, s2, s3, s4, s5, s6 = playoff_field[:6]
+                semis_counts[s1] += 1
+                semis_counts[s2] += 1
+                w_3_6 = draw_game_winner(s3, s6)
+                w_4_5 = draw_game_winner(s4, s5)
+                semis_counts[w_3_6] += 1
+                semis_counts[w_4_5] += 1
+                f1 = draw_game_winner(s1, w_4_5)
+                f2 = draw_game_winner(s2, w_3_6)
+                finals_counts[f1] += 1
+                finals_counts[f2] += 1
+                champ = draw_game_winner(f1, f2)
+                champ_counts[champ] += 1
+            elif len(playoff_field) >= 4:
+                s1, s2, s3, s4 = playoff_field[:4]
+                for s in [s1, s2, s3, s4]:
+                    semis_counts[s] += 1
+                f1 = draw_game_winner(s1, s4)
+                f2 = draw_game_winner(s2, s3)
+                finals_counts[f1] += 1
+                finals_counts[f2] += 1
+                champ = draw_game_winner(f1, f2)
+                champ_counts[champ] += 1
+            else:
+                f1, f2 = playoff_field[0], playoff_field[1]
+                finals_counts[f1] += 1
+                finals_counts[f2] += 1
+                champ = draw_game_winner(f1, f2)
+                champ_counts[champ] += 1
+
+        else:
+            # Already in Playoffs: read active bracket matchups & byes directly from current week's box_scores
+            active_games = []
+            bye_teams = []
+            for m in matchups:
+                # Filter out consolation ladder if matchup_type indicates consolation
+                m_type = m.get("matchup_type", "").upper()
+                if "CONSOLATION" in m_type or "LOSER" in m_type:
+                    continue
+                h_t, a_t = m["home_team"], m["away_team"]
+                if h_t == "BYE" and a_t != "BYE":
+                    bye_teams.append(a_t)
+                elif a_t == "BYE" and h_t != "BYE":
+                    bye_teams.append(h_t)
+                elif h_t != "BYE" and a_t != "BYE":
+                    active_games.append((h_t, a_t))
+
+            # Fallback if box_scores didn't separate winners/losers bracket cleanly
+            if not active_games:
+                seeded = sorted(all_team_names, key=lambda x: team_profiles[x]["standing"])
+                active_field = seeded[: min(playoff_spots, len(seeded))]
+                if len(active_field) >= 4:
+                    active_games = [(active_field[0], active_field[3]), (active_field[1], active_field[2])]
+
+            for bt in bye_teams:
+                if bt in playoff_counts:
+                    playoff_counts[bt] += 1
+            for h_t, a_t in active_games:
+                if h_t in playoff_counts:
+                    playoff_counts[h_t] += 1
+                if a_t in playoff_counts:
+                    playoff_counts[a_t] += 1
+
+            # Determine remaining rounds based on how many active playoff teams remain
+            total_alive = len(bye_teams) + (2 * len(active_games))
+
+            if total_alive >= 5:
+                # Quarterfinal Round (e.g., 6-team bracket: 2 BYEs + 2 QF games)
+                for bt in bye_teams:
+                    if bt in semis_counts:
+                        semis_counts[bt] += 1
+                qf_winners = []
+                for h_t, a_t in active_games:
+                    w = draw_game_winner(h_t, a_t, use_current_week=True)
+                    if w in semis_counts:
+                        semis_counts[w] += 1
+                    qf_winners.append(w)
+
+                # Pair BYE teams vs QF winners in Semifinals
+                semi_field = bye_teams + qf_winners
+                if len(semi_field) >= 4:
+                    f1 = draw_game_winner(semi_field[0], semi_field[-1])
+                    f2 = draw_game_winner(semi_field[1], semi_field[-2])
+                    if f1 in finals_counts:
+                        finals_counts[f1] += 1
+                    if f2 in finals_counts:
+                        finals_counts[f2] += 1
+                    champ = draw_game_winner(f1, f2)
+                    if champ in champ_counts:
+                        champ_counts[champ] += 1
+
+            elif total_alive in {3, 4}:
+                # Semifinal Round (Final 4)
+                for bt in bye_teams:
+                    if bt in semis_counts:
+                        semis_counts[bt] += 1
+                for h_t, a_t in active_games:
+                    if h_t in semis_counts:
+                        semis_counts[h_t] += 1
+                    if a_t in semis_counts:
+                        semis_counts[a_t] += 1
+
+                finalists = list(bye_teams)
+                for h_t, a_t in active_games:
+                    w = draw_game_winner(h_t, a_t, use_current_week=True)
+                    finalists.append(w)
+
+                for f in finalists:
+                    if f in finals_counts:
+                        finals_counts[f] += 1
+                if len(finalists) >= 2:
+                    champ = draw_game_winner(finalists[0], finalists[1])
+                    if champ in champ_counts:
+                        champ_counts[champ] += 1
+
+            elif total_alive == 2:
+                # Championship Game!
+                h_t, a_t = active_games[0]
+                for t in [h_t, a_t]:
+                    if t in semis_counts:
+                        semis_counts[t] += 1
+                    if t in finals_counts:
+                        finals_counts[t] += 1
+                champ = draw_game_winner(h_t, a_t, use_current_week=True)
+                if champ in champ_counts:
+                    champ_counts[champ] += 1
+
+    rows = []
+    for t_name, prof in team_profiles.items():
+        champ_pct = round((champ_counts[t_name] / n_sims) * 100, 1)
+        finals_pct = round((finals_counts[t_name] / n_sims) * 100, 1)
+        semis_pct = round((semis_counts[t_name] / n_sims) * 100, 1)
+        playoff_pct = round((playoff_counts[t_name] / n_sims) * 100, 1)
+
+        if champ_pct >= 25.0:
+            tier = "👑 Title Favorite"
+        elif champ_pct >= 12.0:
+            tier = "🔥 Top Contender"
+        elif champ_pct >= 4.0:
+            tier = "🎯 Dark Horse"
+        elif playoff_pct > 0:
+            tier = "🎲 Longshot"
+        else:
+            tier = "❌ Eliminated"
+
+        rows.append(
+            {
+                "Team": t_name,
+                "Manager": prof["owner"],
+                "Record": prof["record"],
+                "Tier": tier,
+                "Weekly Power (Proj)": prof["power_mean"],
+                "Make Playoffs %": playoff_pct,
+                "Make Semis %": semis_pct,
+                "Make Finals %": finals_pct,
+                "Win Championship %": champ_pct,
+            }
+        )
+
+    out_df = pd.DataFrame(rows).sort_values(
+        ["Win Championship %", "Make Finals %", "Make Semis %", "Weekly Power (Proj)"],
+        ascending=False,
+    ).reset_index(drop=True)
+    out_df.insert(0, "Rank", range(1, len(out_df) + 1))
+    return out_df
 
 
 # ---------------------------------------------------------
@@ -846,9 +1184,10 @@ if espn_league_id.strip().isdigit():
 # ---------------------------------------------------------
 # Navigation Tabs
 # ---------------------------------------------------------
-tab_scoreboard, tab1, tab2, tab3, tab4, tab5 = st.tabs(
+tab_scoreboard, tab_champ, tab1, tab2, tab3, tab4, tab5 = st.tabs(
     [
         "🏟️ League Scoreboard & Win Odds",
+        "🏆 Championship Odds",
         "📋 Auto-Lineup Optimizer",
         "⚔️ Head-to-Head Start/Sit",
         "📅 Playoff Schedule (Wks 15–17)",
@@ -968,7 +1307,6 @@ with tab_scoreboard:
                         if not sim["home_details"].empty:
                             st.dataframe(sim["home_details"], use_container_width=True, hide_index=True)
 
-                    # Overlapping outcome density plot
                     dist_df = pd.DataFrame(
                         {
                             "Projected Total": np.concatenate([sim["away_sims"], sim["home_sims"]]),
@@ -998,7 +1336,100 @@ with tab_scoreboard:
         )
 
 # =========================================================
-# TAB 1: FULL ESPN ROSTER OPTIMIZER & OPPONENT MATCHUP
+# TAB 1: WEEKLY UPDATING CHAMPIONSHIP ODDS (5,000 BRACKET SIMS)
+# =========================================================
+with tab_champ:
+    st.subheader(f"🏆 Live Championship Win Probability (Updated for Week {target_week})")
+    st.caption(
+        "Simulates the **entire remaining regular season and full playoff bracket 5,000 times** using live standings, "
+        "remaining schedules, first-round playoff byes, and each roster's true weekly power rating."
+    )
+
+    if espn_data and espn_data["ok"]:
+        with st.spinner("Simulating 5,000 full playoff brackets..."):
+            champ_df = simulate_championship_odds(
+                espn_data=espn_data,
+                skill_stats=skill_stats,
+                schedules=schedules,
+                dvp_table=dvp_table,
+                espn_meta_map=espn_meta_map,
+                norm_to_display=norm_to_display,
+                target_week=int(target_week),
+                max_season_week=max_season_week,
+                n_sims=5000,
+            )
+
+        if not champ_df.empty:
+            top_fav = champ_df.iloc[0]
+            my_champ_str = ""
+            if my_team_obj:
+                my_row = champ_df[champ_df["Team"] == my_team_obj["team_name"]]
+                if not my_row.empty:
+                    r = my_row.iloc[0]
+                    my_champ_str = (
+                        f" | **Your Team (`{r['Team']}`):** `{r['Win Championship %']}%` to win the title "
+                        f"(`{r['Make Finals %']}%` Finals)"
+                    )
+
+            st.markdown(
+                f"""
+                <div class="champ-banner">
+                    <span style="color:#d4af37; font-weight:800; letter-spacing:0.05em;">🏆 CHAMPIONSHIP FAVORITE (WEEK {target_week})</span><br>
+                    <span style="font-size:1.35rem; font-weight:800; color:#ffffff;">{top_fav['Team']}</span>
+                    <span style="color:#8b949e;">({top_fav['Record']})</span> —
+                    <span style="color:#3fb950; font-size:1.25rem; font-weight:800;">{top_fav['Win Championship %']}%</span> Title Odds
+                    {my_champ_str}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            # Championship Odds Horizontal Bar Chart
+            fig_champ = px.bar(
+                champ_df.sort_values("Win Championship %", ascending=True),
+                x="Win Championship %",
+                y="Team",
+                orientation="h",
+                text="Win Championship %",
+                color="Win Championship %",
+                color_continuous_scale="YlOrRd",
+            )
+            fig_champ.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
+            fig_champ.update_layout(
+                height=max(360, len(champ_df) * 38),
+                xaxis_title="Championship Win Probability (%)",
+                yaxis_title="",
+                coloraxis_showscale=False,
+                margin=dict(l=10, r=40, t=10, b=20),
+            )
+            st.plotly_chart(fig_champ, use_container_width=True)
+
+            # Full Round-by-Round Advancement Table
+            st.markdown("#### 📊 Round-by-Round Advancement Odds")
+            st.dataframe(
+                champ_df,
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Make Playoffs %": st.column_config.ProgressColumn(
+                        "Make Playoffs %", min_value=0, max_value=100, format="%.1f%%"
+                    ),
+                    "Make Semis %": st.column_config.ProgressColumn(
+                        "Make Semis %", min_value=0, max_value=100, format="%.1f%%"
+                    ),
+                    "Make Finals %": st.column_config.ProgressColumn(
+                        "Make Finals %", min_value=0, max_value=100, format="%.1f%%"
+                    ),
+                    "Win Championship %": st.column_config.ProgressColumn(
+                        "Win Championship %", min_value=0, max_value=100, format="%.1f%%"
+                    ),
+                },
+            )
+    else:
+        st.info("👈 Enter your **ESPN League ID** in the left sidebar to compute weekly updating Championship Odds!")
+
+# =========================================================
+# TAB 2: FULL ESPN ROSTER OPTIMIZER & OPPONENT MATCHUP
 # =========================================================
 with tab1:
     st.subheader("📋 Optimal Starting Lineup Generator")
@@ -1071,7 +1502,7 @@ with tab1:
         )
 
 # =========================================================
-# TAB 2: HEAD-TO-HEAD START / SIT COMPARISON
+# TAB 3: HEAD-TO-HEAD START / SIT COMPARISON
 # =========================================================
 with tab2:
     st.subheader("⚔️ Compare Specific Start / Sit Decisions")
@@ -1157,7 +1588,7 @@ with tab2:
             st.plotly_chart(fig_trend, use_container_width=True)
 
 # =========================================================
-# TAB 3: PLAYOFF SCHEDULE STRENGTH (WEEKS 15–17)
+# TAB 4: PLAYOFF SCHEDULE STRENGTH (WEEKS 15–17)
 # =========================================================
 with tab3:
     st.subheader("📅 Fantasy Playoff Matchup Roadmap (Weeks 15–17)")
@@ -1183,7 +1614,7 @@ with tab3:
     st.dataframe(sos_df, use_container_width=True, hide_index=True)
 
 # =========================================================
-# TAB 4: ESPN WAIVER WIRE & HANDCUFF FINDER
+# TAB 5: ESPN WAIVER WIRE & HANDCUFF FINDER
 # =========================================================
 with tab4:
     st.subheader("💎 ESPN Waiver Wire Breakouts & Playoff Stashes")
@@ -1255,7 +1686,7 @@ with tab4:
     )
 
 # =========================================================
-# TAB 5: DEFENSE VS POSITION HEATMAP
+# TAB 6: DEFENSE VS POSITION HEATMAP
 # =========================================================
 with tab5:
     st.subheader("🛡️ Defense vs. Position (DvP) Matchup Matrix")
